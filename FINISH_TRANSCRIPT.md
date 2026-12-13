@@ -8,7 +8,13 @@ From the repository root, locate the relevant export. The following command appl
 find "${CODEX_HOME:-$HOME/.codex}/sessions" -name 'rollout-*.jsonl' -print
 ```
 
-After verifying that the export includes the final turn, run these commands in Bash from the checkout with the actual log. Enter the path when prompted. Inspect the staged copy and redact any secrets or private data. Document redactions in log.txt. This procedure expects a fresh staging directory.
+After verifying the completed export and inspecting it for private information, run the following command from the checkout. Replace the path with the actual reviewed file. Pass additional paths for separate relevant sessions if needed. Keep every real session that contributed. The script verifies both archives and refuses to overwrite prior archives.
+
+```bash
+python3 finish_transcript.py --reviewed "/path/to/finished-session.jsonl"
+```
+
+Alternatively, run these commands in Bash from the checkout with the actual log. Enter the path when prompted. Inspect the staged copy and redact any secrets or private data. Document redactions in log.txt. This procedure expects a fresh staging directory.
 
 ```bash
 set -e

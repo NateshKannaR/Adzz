@@ -121,6 +121,72 @@ class Contract(unittest.TestCase):
                     if len(c["varied"]) > 1:
                         self.assertIn("complete packages", c["finding"])
 
+    def test_independent_snapshot_and_repair(self):
+        from main import repair
+        from unittest.mock import patch
+
+        agent = Agent(self.db)
+        brief, bad = self.db.collect(self.r)
+        bad[0]["outcome"]["count"] = 999999
+        with patch.object(Evidence, "collect", return_value=(brief, bad)):
+            o, t = agent.run(self.r)
+            errors = check(self.r, o, t, self.db)
+            self.assertIn("reconciliation", errors)
+            fixed, trace, action = repair(agent, self.db, self.r, o, t, errors)
+            self.assertTrue(action.startswith("recover"))
+            self.assertFalse(check(self.r, fixed, trace, self.db))
+
+    def test_missing_delivery(self):
+        o = copy.deepcopy(self.o)
+        o["decision_metrics_json"].pop()
+        self.assertIn("metric coverage", check(self.r, o, self.t, self.db))
+
+    def test_overlapping_caps(self):
+        from planning import terms
+
+        r = dict(
+            self.r,
+            question="Shared cap covers ad_1 and ad_2 together. Shared cap published and effective on 2020-01-01 is $22. Shared cap published and effective on 2099-01-01 is $100. Shared cap covers ad_2 and ad_3 together. Shared cap published and effective on 2020-01-01 is $16.",
+        )
+        self.assertEqual(len(terms(r).caps), 2)
+        items = []
+        for i in [1, 2, 3]:
+            x = dict(
+                self.x, ad_id=f"ad_{i}", scope_id=str(i), limit={}, max_spend_usd=None
+            )
+            items.append((x, metrics(r, [x])))
+        a, left = optimize(r, items)
+        self.assertEqual(sum(z["allocation_usd"] for z in a), 38)
+
+    def test_signed_policy(self):
+        agent = Agent(self.db)
+        for r in self.requests:
+            if "fixed booking options" in r["question"]:
+                o, t = agent.run(r)
+                self.assertFalse(check(r, o, t, self.db))
+                for m in o["decision_metrics_json"]:
+                    if "option" in m["projection"]:
+                        m["projection"]["outcomes"] += 1
+                self.assertTrue(check(r, o, t, self.db))
+
+    def test_objective_order(self):
+        r = dict(self.r, objective="net_value", outcome_value_usd="20")
+        items = []
+        for i, cost in enumerate([100, 50]):
+            x = dict(
+                self.x,
+                ad_id=str(i),
+                spend_usd=cost,
+                limit={},
+                max_spend_usd=None,
+                outcome=dict(count=10),
+            )
+            items.append((x, metrics(r, [x])))
+        self.assertEqual(optimize(r, items)[0][0]["ad_variant_id"], "1")
+        for x, m in items:
+            m["unit_contribution_usd"] = 1
+        self.assertEqual(optimize(r, items)[0], [])
+
 
 if __name__ == "__main__":
     unittest.main()

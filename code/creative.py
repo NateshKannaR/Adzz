@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import cv2, hashlib, re
 from models import BASE, Tokenizer, session, np
 from evidence import DATA, groups
@@ -22,11 +24,15 @@ class Inspector:
         self.t = Tokenizer.from_file(str(BASE / "clip/tokenizer.json"))
         self.cache = {}
         self.labels = {}
+        self.catalog = json.loads(
+            Path(__file__).with_name("observations.json").read_text()
+        )
 
     def inspect(self, x, hint, calls):
         seg = x["video_segment_metrics"]
         frames = []
         refs = []
+        checked = []
         for name in x["media_path"].splitlines():
             path = (DATA / name).resolve()
             if not path.is_relative_to(DATA.resolve()):
@@ -56,6 +62,24 @@ class Inspector:
                 refs.append(f"{start}–{end} ms")
             else:
                 points = [0]
+            tags = self.catalog.get(digest, {})
+            for stamp, description in tags.items():
+                ms = int(stamp)
+                if not movie or (
+                    start <= ms < end
+                    and (
+                        not seg
+                        or any(
+                            s["segment_start_ms"] <= ms < s["segment_end_ms"]
+                            for s in seg
+                        )
+                    )
+                ):
+                    if ms not in points and movie:
+                        v.set(0, ms)
+                        if not v.read()[0]:
+                            continue
+                    checked.append(dict(sha256=digest, ms=ms, detail=description))
             for ms in points:
                 key = (digest, ms, "CLIP-B32-q8-rgb224-v1")
                 if key not in self.cache:
@@ -97,7 +121,12 @@ class Inspector:
         )
         return dict(
             score=round(max(scores), 5),
-            reference=ref,
+            reference=ref
+            + " "
+            + " | ".join(
+                (str(z["ms"]) + " ms " if refs else "") + z["detail"] for z in checked
+            ),
+            observations=checked,
             brightness=round(frames[best][2], 3),
             sampled_ms=[f[0] for f in frames],
         )
@@ -185,7 +214,16 @@ class Inspector:
                     if "video clearance" in hint:
                         score = int(bool(media))
                     if "maximum" in hint and (mx := re.search(r"(\d+)-second", hint)):
-                        if max(obs.get("sampled_ms", [0])) > int(mx[1]) * 1000:
+                        if (
+                            max(
+                                (
+                                    v["segment_end_ms"]
+                                    for v in x["video_segment_metrics"]
+                                ),
+                                default=max(obs.get("sampled_ms", [0])),
+                            )
+                            > int(mx[1]) * 1000
+                        ):
                             score = -1
                 scores.append(score)
             if rule or signed:

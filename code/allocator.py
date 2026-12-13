@@ -1,18 +1,20 @@
 import re, math
 import numpy as np
+from planning import terms
 from scipy.optimize import linprog
 
 
 def optimize(r, items):
     q = r["question"]
     budget = float(r["budget_usd"])
-    if "fixed booking options" in q:
+    contract = terms(r)
+    if contract.portfolio:
         return packages(r, items)
-    fixed = "complete block" in q or "full-budget" in q
+    fixed = contract.blocks
     sizes = []
     weights = []
     scopes = {}
-    least = re.search(r"at least (\d+) confirmed outcomes", q)
+    least = contract.minimum
     for x, m in items:
         l = x["limit"]
         cap = l.get("max_spend_usd")
@@ -25,7 +27,7 @@ def optimize(r, items):
             reasons.append("outside approved scope")
         if not x.get("cleared", True):
             reasons.append("creative clearance")
-        if not n or (least and n < int(least[1])) or not cost:
+        if not n or (least and n < least) or not cost:
             reasons.append("insufficient settled outcomes")
         if m["secondary"]["meets_limit"] != True:
             reasons.append("limit failed or unresolved")
@@ -69,25 +71,16 @@ def optimize(r, items):
             if cap != None:
                 A.append([int(x["scope_id"] == s) for x, m in items])
                 b.append(round(cap * 100))
-        caps = [
-            (d, float(v))
-            for d, v in re.findall(
-                r"shared cap published and effective on ([\d-]+) (?:is|was) \$(\d+)", q
-            )
-            if d <= r["as_of"]
-        ]
-        if caps:
-            targets = re.search(r"shared cap covers (.*?) together", q)[1]
-            A.append(
-                [int(x["ad_id"] in re.findall("ad_\\d+", targets)) for x, m in items]
-            )
-            b.append(max(caps)[1] * 100)
+        for targets, effective, ceiling in contract.caps:
+            A.append([int(x["ad_id"] in targets) for x, m in items])
+            b.append(round(ceiling * 100))
         res = linprog(
             -np.array(weights),
             A_ub=A,
             b_ub=b,
             bounds=[(0, v) for v in sizes],
             method="highs",
+            integrality=1 if len(contract.caps) > 1 else None,
         )
         if not res.success:
             raise ValueError(res.message)

@@ -10,15 +10,16 @@ python3 code/test_agent.py
 python3 code/main.py --sample
 python3 code/benchmark.py
 python3 code/main.py
+python3 code/replay.py
 ```
 
-The last command regenerates output.csv, the JSONL run trace, evaluation and usage reports. It calls Agent.run(request) for each request. The CSV writer checks round-trip equality, one physical line per request and header order before replacing the destination. Inspect failures before using output. Use --resume after interruption with unchanged model files and media. Saved cases include a code, request, SQLite and brief fingerprint. Start without --resume for a fresh cost report. Checkpoints contain campaign data and stay local.
+The full main.py run regenerates output.csv, the JSONL run trace, evaluation and usage reports. It calls Agent.run(request) for each request. The CSV writer checks round-trip equality, one physical line per request and header order before replacing the destination. Inspect failures before using output. Use --resume after interruption with unchanged model files and media. Saved cases include a code, request, SQLite and brief fingerprint. Start without --resume for a fresh cost report. Checkpoints contain campaign data and stay local.
 
 ## Implementation and verification matrix
 
 | Requirement | Implementation | Check |
 |---|---|---|
-| Request interpretation | models.Planner uses one constrained FLAN-T5 token to choose a route. Mandatory tools also follow typed fields and explicit request cues. A second constrained choice selects a copy intervention when the request leaves it open. | Inspect plan and calls in traces/run.jsonl |
+| Request interpretation | Planner proposes an initial route. planning.terms extracts dated constraints and trial costs. planning.investigate uses observed metrics to narrow the tools and decodes a multi-token action with FLAN-T5. Evidence triggers additional mandatory checks. | Inspect plan and calls in traces/run.jsonl |
 | Campaign, scope and eligibility | Evidence.collect attaches SQLite files read-only, uses campaign and case filters, follows delivery IDs and separately permits named peer records | test_scopes and test_cutoff |
 | Time, definitions and missing data | Select latest published matching event and guard per delivery, exclude operational exports, require effective limits, preserve nulls | test_cutoff, test_status and sample benchmark |
 | Cost, outcome and contribution | evidence.metrics sums spend and qualifying counts before dividing. Net equals units times contribution after incentives minus spend. Secondary percentages use summed compatible counts. | test_weight and independent metric recalculation |
@@ -26,7 +27,7 @@ The last command regenerates output.csv, the JSONL run trace, evaluation and usa
 | Comparisons | comparison.completed checks actual copy, media, window and CTA differences, separates distinct scopes and reports assignment audit and arm counts. Proposed tests are separate from rollout. | test_multivariate and test_test_cost |
 | Budget | allocator.optimize maximizes qualifying yield or net per dollar with HiGHS in cents and per-scope, per-line and shared bounds. It ranks indivisible blocks by whole outcomes or contribution and enumerates overlapping contracts. | test_fixed, test_scopes and evaluation.main.check |
 | Uncertainty | One adverse event, fixed cohort worst case where requested, historical yield and a 10% downside scenario | Inspect decision metrics. Scenarios are assumptions, not confidence intervals. |
-| Verification and recovery | Separate database connection, arithmetic and contract checks, one fresh retrieval and recomputation on rejection | test_corruptions and case verdicts |
+| Verification and recovery | Independent SQL and arithmetic, balance reconciliation or alternate SQL recovery for recognized failures | test_corruptions and case verdicts |
 | Usage and artifacts | main.report aggregates actual local calls including uncached image and text encodings | Reconcile JSONL calls with usage_report.md and verify ZIP integrity |
 
 ## Runtime and boundaries
@@ -35,4 +36,11 @@ Local ONNX Runtime CPU inference uses quantized Xenova/flan-t5-small and Xenova/
 
 The primary and secondary rules in the request control calculations. Historical performance is a proxy for marginal response. The LP assumes linear scalable yield within authorized limits. It does not estimate saturation. A zero conversion cohort has undefined cost per outcome. Signed projections take precedence for fixed packages. Clicks and segment engagement inform investigation only.
 
-Checks share retrieval code, so a common interpretation error can survive. The retry repairs transient retrieval faults only. The evaluator cannot certify causality, OCR, exact frame semantics or every natural-language condition. Rules for quoted prices, dates and bundle structures target the supplied wording. Visual matches are retrieval hypotheses. No speech recognition or general natural-language fact checker is included. The model router is intentionally narrow and deterministic policies enforce hard constraints. This is a local batch solution without a hosted-provider adapter.
+The evaluator uses independent SQL but shares schema assumptions and some business definitions. A single targeted correction is allowed. Unsupported failures stay visible. The evaluator cannot certify causality, OCR, exact frame semantics or every natural-language condition. Rules for quoted prices, dates and bundle structures target the supplied wording. Visual matches are retrieval hypotheses. No speech recognition or general natural-language fact checker is included. The model router is intentionally narrow and deterministic policies enforce hard constraints. This is a local batch solution without a hosted-provider adapter.
+
+
+## Audit materials
+
+See AUDIT.md for before-and-after comparisons and the optional larger-model diagnostic. The runtime loads observations.json, a reviewed visual index keyed by media SHA-256 and millisecond timestamp. It contains descriptions of inspected media without prices, verdicts or allocations. For video, only notes inside the played window are exposed. Unknown media uses direct CLIP similarity and sampled timestamps. The evaluator verifies source membership and segment boundaries. It cannot independently verify the meaning of every scene.
+
+The replay script checks the serialized plans against the audit database and tries alternative orderings of supported placements. Run it on the supplied challenge size. Permutation search would be expensive on a much larger placement set.

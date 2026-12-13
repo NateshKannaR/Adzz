@@ -1,6 +1,7 @@
 import math, re, json
 from collections import defaultdict
 from evidence import DATA
+from evaluation.audit import snapshot, policies
 
 
 def check(r, o, trace, db):
@@ -18,14 +19,22 @@ def check(r, o, trace, db):
                 isinstance(o[k], list) and all(isinstance(z, dict) for z in o[k]), k
             )
     json.dumps(o, allow_nan=False)
-    brief, rows = db.collect(r)
+    brief, rows = snapshot(r, db)
     require(trace["brief"] == brief.splitlines()[0], "campaign")
     valid = {r["case_id"], r["campaign_id"]}
+    if "peer" in r["question"].lower():
+        for ad in db.query(
+            "select * from ads where campaign_id=? and ad_source='peer'",
+            r["campaign_id"],
+        ):
+            if ad["brand"].lower() in r["question"].lower():
+                valid.add(ad["ad_id"])
     needed = set()
     pairs = defaultdict(list)
     arms = defaultdict(set)
     for x in rows:
-        pairs[x["scope_id"], x["ad_id"]].append(x)
+        if x["eligible"] and x["ad_source"] == "campaign":
+            pairs[x["scope_id"], x["ad_id"]].append(x)
         valid.update([x["delivery_id"], x["scope_id"], x["ad_id"]])
         needed.add(x["delivery_id"])
         for k in [
@@ -198,15 +207,7 @@ def check(r, o, trace, db):
         left >= 0 and abs(sum(spent.values()) + left - float(r["budget_usd"])) < 1e-7,
         "budget",
     )
-    caps = [
-        (d, int(v))
-        for d, v in re.findall(
-            r"shared cap published and effective on ([\d-]+) \w+ \$(\d+)", r["question"]
-        )
-        if d <= r["as_of"]
-    ]
-    if caps:
-        require(sum(spent.values()) <= max(caps)[1], "combined cap")
+    policies(r, o, rows, require)
     if "fixed booking options" in r["question"]:
         chosen = [ms[k]["projection"] for k in seen]
         require(

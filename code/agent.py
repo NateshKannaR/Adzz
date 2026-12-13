@@ -2,7 +2,8 @@ import re
 from dataclasses import asdict
 from evidence import groups, metrics
 from allocator import optimize
-from comparison import completed, propose
+from comparison import completed, propose, creative_test
+from planning import investigate
 from models import Planner
 from creative import Inspector
 
@@ -68,20 +69,21 @@ class Agent:
         self.planner = Planner()
         self.inspector = Inspector()
 
-    def run(self, r):
+    def run(self, r, recovered=None):
         plan = self.planner(r)
         calls = [["flan", plan.tokens, 1, plan.route]]
-        brief, rows = self.db.collect(r)
+        brief, rows = self.db.collect(r) if recovered is None else recovered
         items = [
             (xs[0], metrics(r, xs))
             for xs in groups(rows, lambda x: (x["scope_id"], x["ad_id"])).values()
         ]
+        notes, inquiry, peer = investigate(self.planner, self.db, r, items, plan, calls)
         self.inspector.review(r, items, plan, calls)
         alloc, left = optimize(r, items)
         funded = {(a["ad_variant_id"], a["scope"]["scope_id"]) for a in alloc}
         comps = completed(r, rows)
         creative = []
-        notes = []
+
         q = r["question"]
         bases = []
         for x, m in items:
@@ -146,11 +148,30 @@ class Agent:
                         else ""
                     )
                 )
+            if "one_adverse_event_pct" in m and any(
+                z in q.lower()
+                for z in [
+                    "stress-test",
+                    "additional return",
+                    "second substitution",
+                    "how close",
+                ]
+            ):
+                rate = m["one_adverse_event_pct"]
+                passes = (
+                    rate <= s["limit"] if s["operator"] == "<=" else rate >= s["limit"]
+                )
+                notes.append(
+                    f"{a} with one additional adverse event would reach {rate:.2f}% and {'pass' if passes else 'fail'} the limit."
+                )
             if "bounds" in m:
                 notes.append(f"Fixed cohort {m['bounds']}. Revisit after adjudication.")
-            if x["delivery_id"] in q or x["ad_source"] == "peer":
+            if (
+                x["delivery_id"] in re.findall(r"delivery_\d+", q)
+                or x["ad_source"] == "peer"
+            ):
                 notes.append(
-                    f"{x['delivery_id']} covers {x['audience']} in {x['region']}. Observed CTR {100 * x['clicks'] / max(x['impressions'], 1):.2f}%. "
+                    f"{x['delivery_id']} covers {x['audience']} in {x['region']}. "
                     + (
                         "The extract lacks the specified outcome. Do not use it as a benchmark."
                         if not x["outcome"]
@@ -175,13 +196,16 @@ class Agent:
             )
         if slot := re.search(r"test slot in (.*?) using", q):
             base = next((x for x in bases if x["region"] == slot[1]), base)
-        test = bool(
-            re.search(
-                r"(?<!stress-)\btest\b(?![- ]mode| drive| whether| checkout| results?| link| exercise)|testable sentence|signed timeline|follow-up|experiment|propose\b|draft creative|clean comparison|revise the comparison|A/B design|single creative edit",
-                q,
-                re.I,
+        test = inquiry["terms"]["experiment"]
+        if "opening-shot" in q.lower() or "playbacks" in q.lower():
+            base = next(
+                (
+                    x
+                    for x in (bases or rows)
+                    if x["eligible"] and x["video_segment_metrics"]
+                ),
+                base,
             )
-        )
         if "only if the current cohort" in q:
             target = next(
                 (
@@ -196,6 +220,10 @@ class Agent:
                 base = target
         if test:
             proposal = propose(r, rows, base, left, self.planner, calls)
+            treatment = creative_test(r, rows, base, proposal)
+            creative.append(treatment)
+            if treatment["element"] == "opening shot":
+                notes.append(treatment["reason"])
             comps.append(proposal)
             notes.append("Test separately after approval. No trial spend is booked.")
             if "estimated_cost_usd" in proposal:
@@ -215,7 +243,7 @@ class Agent:
             notes.append(
                 "Use the observed arm results within the original audience. Do not credit a single change when other elements or assignment also differ."
             )
-        if test or "requirement" in base or comps:
+        if "requirement" in base or (comps and not test):
             ref = (
                 base.get("inspection", {}).get("reference", "")
                 + " | "
@@ -268,18 +296,26 @@ class Agent:
             notes.append(
                 "Whole outcomes assume unchanged historical yield, rounded down. Lower yield can reverse the ranking."
             )
+        evidence = sources(r, rows)
+        if peer:
+            _, aid, copy = peer
+            evidence.append(dict(source_id=aid, detail=copy))
+            notes.append("Peer copy: " + copy)
         result = dict(
             case_id=r["case_id"],
             allocations_json=alloc,
             unallocated_budget_usd=left,
-            decision_metrics_json=[m for x, m in items],
+            decision_metrics_json=[
+                m for x, m in items if x["eligible"] and x["ad_source"] == "campaign"
+            ],
             creative_recommendations_json=creative,
             comparisons_json=comps,
-            evidence_refs_json=sources(r, rows),
+            evidence_refs_json=evidence,
             rationale=" ".join(" ".join(notes).replace("None", "pending").split()),
         )
         return result, dict(
             plan=asdict(plan),
+            inquiry=inquiry,
             brief=brief.splitlines()[0],
             calls=calls,
             evidence=[v["source_id"] for v in result["evidence_refs_json"]],

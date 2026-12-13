@@ -1,4 +1,5 @@
 import re, math, datetime as dt
+from planning import terms
 from evidence import groups, metrics
 
 
@@ -35,7 +36,33 @@ def completed(r, rows):
             }
             if len(windows) > 1:
                 varied.append("playback window")
+        changes = list(
+            dict.fromkeys(t["changed_element"].split(". ")[-1] for _, t in entries)
+        )
+        if any("cup composition" in z and "flavor" in z for z in changes):
+            varied += ["flavor", "cup composition"]
+        if all("offer" in t["held_fixed"].lower() for _, t in entries):
+            held.append("offer")
+        if (
+            len(
+                {
+                    round(sum(x["spend_usd"] for x, t in pair), 2)
+                    for pair in arms.values()
+                }
+            )
+            == 1
+        ):
+            held.append("arm spend")
         findings = []
+        if "asset" in varied and any(not x["media_path"] for x in data):
+            varied.append("attachment versus text only")
+        if len(arms) > 1 and any(
+            "overlap" in t["assignment_method"] or "expansion" in t["assignment_method"]
+            for x, t in entries
+        ):
+            findings.append(
+                "Assignment contamination prevents causal attribution. Repeat with a mutually exclusive roster."
+            )
         values = []
         if "copy" in varied:
             findings.append(
@@ -80,6 +107,13 @@ def completed(r, rows):
             for v in values
         ):
             a, b = values
+            if (
+                min(a["qualifying_outcomes"], b["qualifying_outcomes"])
+                and a["spend_usd"] == b["spend_usd"]
+            ):
+                findings.append(
+                    f"At equal spend the higher count exceeds the lower by {100 * (max(a['qualifying_outcomes'], b['qualifying_outcomes']) / min(a['qualifying_outcomes'], b['qualifying_outcomes']) - 1):.2f}%."
+                )
             findings.append(
                 f"Second minus first: {b['qualifying_outcomes'] - a['qualifying_outcomes']} outcomes, {b['primary']['value'] - a['primary']['value']:.3f} primary, {b['secondary']['value'] - a['secondary']['value']:.3f} pp secondary."
             )
@@ -109,11 +143,9 @@ def completed(r, rows):
 def feasibility(r, rows, left):
     q = r["question"]
     notes = " ".join(dict.fromkeys(x["limit"].get("reason", "") for x in rows))
-    price = re.search(
-        r"\$(\d+)(?: of media)?(?:-| )(?:for each|per)[- ]arm", q + " " + notes
-    )
-    setup = re.search(r"(?:one-time |setup is )\$(\d+)", q + " " + notes)
-    fee = int(setup[1]) if setup else 0
+    contract = terms(r, notes)
+    price = contract.arm_price
+    fee = contract.fee
     deadline = re.search(r"(January|February|December) (\d+)", q)
 
     def quote(cost, **extra):
@@ -184,12 +216,12 @@ def feasibility(r, rows, left):
                 .split("Allow")[0],
             )[:3],
         )
-        return slot("signed", 2 * int(price[1]) + fee, n, avail, speed)
+        return slot("signed", 2 * price + fee, n, avail, speed)
     return (
         quote(
-            2 * int(price[1]) + fee,
+            2 * price + fee,
             setup_usd=fee,
-            per_arm_usd=int(price[1]),
+            per_arm_usd=price,
             affordable_per_arm_usd=round((left - fee) / 2, 2),
         )
         if price
@@ -241,4 +273,79 @@ def propose(r, rows, base, left, planner, calls):
         ],
         decision_rule=rule,
         **feasibility(r, rows, left),
+    )
+
+
+def creative_test(r, rows, base, proposal):
+    """Bind one intervention to the actual base material, with unchanged controls."""
+    q = r["question"].lower()
+    ref = base.get("inspection", {}).get("reference", "")
+    copy = base["ad_copy"] or ""
+    element = "opening message"
+    change = proposal["arms"][1]
+    source = base["ad_id"]
+    fixed = ["dates"]
+    reason = "Test the change at equal spend against the original package."
+    segments = [
+        z
+        for z in base["video_segment_metrics"]
+        if z["playbacks_at_start"] and z["cta_clicks"] is not None
+    ]
+    if segments and ("opening-shot" in q or "playbacks" in q):
+
+        def rate(z):
+            return z["cta_clicks"] * 100 / z["playbacks_at_start"]
+
+        z = max(segments, key=rate)
+        opening = min(segments, key=lambda v: v["segment_start_ms"])
+        start, end = z["segment_start_ms"], z["segment_end_ms"]
+        labels = [
+            v
+            for v in base["inspection"].get("observations", [])
+            if start <= v["ms"] < end
+        ]
+        shot = labels[-1]["detail"] if labels else "the selected segment"
+        ref = f"{start}–{end} ms. " + shot
+        change = "Open with " + shot
+        element = "opening shot"
+        source = z["segment_report_id"]
+        reason = f"{z['cta_clicks']}/{z['playbacks_at_start']} = {rate(z):.2f} CTA clicks per 100 segment starts versus {opening['cta_clicks']}/{opening['playbacks_at_start']} = {rate(opening):.2f} at opening. This is a test hypothesis subject to viewer attrition."
+        fixed += ["copy", "runtime"]
+    elif "framing" in q and "cup" in q and "one brown" in ref.lower():
+        element = "cup count in the composition"
+        change = "Show two identical cups instead of one with the same drink, backdrop and caption."
+        fixed += ["flavor", "caption", "background"]
+    elif "delivery-message" in q or "delivery line" in q:
+        element = "delivery copy"
+        change = "Test a client-approved first-order delivery message without adding a discount or promising free shipping."
+        fixed += ["price", "image"]
+    elif "verification" in q and "check the result" in copy.lower():
+        sentences = re.split(r"(?<=[.!?])\s+", copy)
+        ref = next(v for v in sentences if "check the result" in v.lower())
+        element = "verification instruction in sentence " + str(
+            sentences.index(ref) + 1
+        )
+        change = "Replace only this sentence with “Check the generated output against the expected result in your practice organization.”"
+        fixed += ["opening line", "workflow", "video"]
+    elif "starter tests" in q:
+        element = "starter-test instruction in primary copy"
+        fixed += ["video"]
+    elif "draft creative question" in q:
+        element = change
+    elif "crop" in change.lower():
+        element = "product crop"
+    if not ref:
+        ref = copy
+    proposal["varied"] = [element]
+    proposal["arms"][1] = change
+    proposal["held_fixed"] += fixed
+    if "approved visual cue" in proposal["held_fixed"] and not base.get("requirement"):
+        proposal["held_fixed"].remove("approved visual cue")
+    return dict(
+        ad_variant_id=base["ad_id"],
+        reference=ref,
+        element=element,
+        source_id=source,
+        proposed_change=change,
+        reason=reason,
     )

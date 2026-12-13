@@ -4,6 +4,7 @@ from agent import Agent
 from evidence import DATA, Evidence
 from models import ROOT
 from evaluation.main import check
+from evaluation.audit import snapshot
 
 CODE = ROOT / "code"
 HEADER = (DATA / "output.csv").read_text().strip().split(",")
@@ -42,7 +43,7 @@ def report(traces):
     save(
         CODE / "evaluation/evaluation.md",
         f"""# CampaignIQ verification
-{passes} passes and {n - passes} failures across {n} requests. Each verdict covers schema, cited record membership, published snapshots, primary and secondary arithmetic, eligibility, caps, budget, recorded arms and applicable test arithmetic. These checks share the retrieval layer and do not certify semantic or visual correctness, optimality or leaderboard scores. Full source lists and model activity are in traces/run.jsonl.
+{passes} passes and {n - passes} failures across {n} requests. Each verdict covers schema, cited record membership, published snapshots, primary and secondary arithmetic, eligibility, caps, budget, recorded arms and applicable test arithmetic. The evaluator reconstructs snapshots with separate SQL. Passing does not certify semantic or visual correctness, optimality or leaderboard scores. Full source lists and model activity are in traces/run.jsonl.
 
 """
         + "\n".join(lines),
@@ -51,7 +52,7 @@ def report(traces):
     save(
         CODE / "evaluation/usage_report.md",
         f"""# Local ONNX Runtime usage
-Final run of {n} requests. Xenova/flan-t5-small quantized used {counts["flan"]} encoder-decoder calls with {ins["flan"]} input tokens and {outs["flan"]} constrained output tokens. Xenova/clip-vit-base-patch32 quantized used {counts["text"]} text calls with {ins["text"]} input tokens and {counts["vision"]} image calls. CLIP returns embeddings with zero generated text tokens. Frames are counted separately from tokenizer IDs.
+Final run of {n} requests. Xenova/flan-t5-small quantized used {counts["flan"]} logical inference calls (one encoder pass plus one decoder step per output token) with {ins["flan"]} input tokens and {outs["flan"]} constrained output tokens. Xenova/clip-vit-base-patch32 quantized used {counts["text"]} text calls with {ins["text"]} input tokens and {counts["vision"]} image calls. CLIP returns embeddings with zero generated text tokens. Frames are counted separately from tokenizer IDs.
 
 Overall {sum(counts.values())} calls, {sum(ins.values())} input and {sum(outs.values())} output tokens, {total} tokens or {total / n:.3f} per request. Estimated API cost for each model, overall and per request is USD 0 because inference runs locally. Hardware, downloads, development sessions and sample runs excluded.
 """,
@@ -60,6 +61,43 @@ Overall {sum(counts.values())} calls, {sum(ins.values())} input and {sum(outs.va
         CODE / "traces/run.jsonl",
         "".join(dump(dict(case_id=k, **t)) + "\n" for k, t in traces.items()),
     )
+
+
+def repair(agent, verifier, r, o, t, errors):
+    if set(errors) == {"budget"}:
+        left = round(
+            float(r["budget_usd"])
+            - sum(v["allocation_usd"] for v in o["allocations_json"]),
+            2,
+        )
+        if left >= 0 and not o["comparisons_json"]:
+            o["unallocated_budget_usd"] = left
+            return o, t, "reconcile unspent balance"
+    if set(errors) & {
+        "evidence",
+        "primary",
+        "secondary",
+        "metric coverage",
+        "snapshot status",
+        "reconciliation",
+        "authorization",
+        "limit",
+        "budget",
+        "ad cap",
+        "scope cap",
+        "combined cap",
+        "capacity",
+        "forecast",
+        "completed tests",
+        "missing delivery",
+        "segment grounding",
+    }:
+        recovered = snapshot(r, verifier)
+        return (
+            *agent.run(r, recovered=recovered),
+            "recover independent SQL snapshot and recompute affected decision",
+        )
+    return o, t, "unresolved, no safe automatic repair"
 
 
 def run(sample=False, resume=False):
@@ -84,6 +122,7 @@ def run(sample=False, resume=False):
     fingerprint = hashlib.sha256()
     for path in sorted(
         list(CODE.rglob("*.py"))
+        + [CODE / "observations.json"]
         + list(DATA.glob("*.sqlite"))
         + list(DATA.glob("campaign_briefs/*.md"))
     ):
@@ -102,15 +141,18 @@ def run(sample=False, resume=False):
         else:
             calls = []
             corrections = []
-            for attempt in range(2):
-                o, t = agent.run(r)
-                calls.extend(t["calls"])
+            o, t = agent.run(r)
+            calls.extend(t["calls"])
+            errors = check(r, o, t, verifier)
+            if errors:
+                original = errors[:]
+                o, t, action = repair(agent, verifier, r, o, t, errors)
+                if action.startswith("recover"):
+                    calls.extend(t["calls"])
                 errors = check(r, o, t, verifier)
-                if not errors:
-                    break
-                if not attempt:
-                    corrections.append(errors)
-                    agent.db = Evidence()
+                corrections.append(
+                    dict(problems=original, action=action, remaining=errors)
+                )
             t.update(
                 version=version, errors=errors, calls=calls, corrections=corrections
             )
