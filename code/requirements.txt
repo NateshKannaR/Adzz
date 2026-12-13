@@ -1,0 +1,5 @@
+onnxruntime==1.32.0
+numpy>=2,<3
+tokenizers>=0.21,<1
+opencv-python-headless==5.1.0.95
+scipy>=1.14

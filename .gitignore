@@ -1,0 +1,9 @@
+log.txt
+*.zip
+/output.csv
+__pycache__/
+.models/
+.run/
+.env
+code/traces/
+code/evaluation/*.md
