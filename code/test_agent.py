@@ -80,6 +80,7 @@ class Contract(unittest.TestCase):
 
     def test_corruptions(self):
         self.assertFalse(check(self.r, self.o, self.t, self.db))
+        bad_future = copy.deepcopy(self.t)
         for mutate in [
             lambda o: o.update(case_id="foreign"),
             lambda o: o["allocations_json"][0].update(ad_variant_id="foreign"),
@@ -88,10 +89,108 @@ class Contract(unittest.TestCase):
                 unallocated_budget_usd=o["unallocated_budget_usd"] + 0.01
             ),
             lambda o: o["decision_metrics_json"][0]["primary"].update(value=-1),
+            lambda o: o["decision_metrics_json"][0]["secondary"].update(value=99.9),
+            lambda o: o["allocations_json"].append(copy.deepcopy(o["allocations_json"][0])),
+            lambda o: o["allocations_json"][0].update(allocation_usd=999999.0),
+            lambda o: o["creative_recommendations_json"].append(
+                dict(ad_variant_id="foreign", element="copy", reference="", proposed_change="x")
+            ),
         ]:
             o = copy.deepcopy(self.o)
             mutate(o)
             self.assertTrue(check(self.r, o, self.t, self.db))
+
+        # Test future report, invalid comparison arms, and invalid test cost mutations.
+        from unittest.mock import patch
+        from evaluation import audit as eval_audit
+
+        brief, rows = eval_audit.snapshot(self.r, self.db)
+        future_rows = copy.deepcopy(rows)
+        future_rows[0]["outcome_reports"].append(
+            dict(future_rows[0]["outcome_reports"][0], reported_on="2099-01-01")
+        )
+        with patch("evaluation.main.snapshot", return_value=(brief, future_rows)):
+            self.assertIn("future", check(self.r, self.o, self.t, self.db))
+
+        comp_req = next(
+            r
+            for r in self.requests
+            if any(c["status"] == "analyzed" for c in Agent(self.db).run(r)[0]["comparisons_json"])
+        )
+        comp_o, comp_t = Agent(self.db).run(comp_req)
+        bad_comp = copy.deepcopy(comp_o)
+        for c in bad_comp["comparisons_json"]:
+            if c["status"] == "analyzed":
+                c["arms"] = ["wrong_arm"]
+        self.assertIn("arm evidence", check(comp_req, bad_comp, comp_t, self.db))
+
+        cost_req = next(
+            r
+            for r in self.requests
+            if any("estimated_cost_usd" in c for c in Agent(self.db).run(r)[0]["comparisons_json"])
+        )
+        cost_o, cost_t = Agent(self.db).run(cost_req)
+        bad_cost = copy.deepcopy(cost_o)
+        for c in bad_cost["comparisons_json"]:
+            if "estimated_cost_usd" in c:
+                c["estimated_cost_usd"] += 1
+        self.assertTrue(check(cost_req, bad_cost, cost_t, self.db))
+
+    def test_multi_scope_placement_approval(self):
+        agent = Agent(self.db)
+        for cid, want_ad in [("case_452", "ad_72"), ("case_595", "ad_71")]:
+            req = next(r for r in self.requests if r["case_id"] == cid)
+            o, t = agent.run(req)
+            self.assertFalse(check(req, o, t, self.db))
+            self.assertEqual([a["ad_variant_id"] for a in o["allocations_json"]], [want_ad])
+
+    def test_dual_secondary_safety_check(self):
+        req = next(r for r in self.requests if r["case_id"] == "case_382")
+        o, t = Agent(self.db).run(req)
+        self.assertFalse(check(req, o, t, self.db))
+        self.assertEqual(len(o["allocations_json"]), 1)
+        brief, rows = self.db.collect(req)
+        bad_rows = copy.deepcopy(rows)
+        for x in bad_rows:
+            for sr in x["secondary_reports"]:
+                if sr["metric"] == "live_mode_misrouting_rate":
+                    sr["numerator"] = 1
+        items = [(x, metrics(req, [x])) for x in bad_rows]
+        alloc, _ = optimize(req, items)
+        self.assertEqual(alloc, [])
+
+    def test_peer_brief_and_paraphrase(self):
+        from planning import terms
+
+        req = next(r for r in self.requests if r["case_id"] == "case_275")
+        o, t = Agent(self.db).run(req)
+        self.assertFalse(check(req, o, t, self.db))
+        self.assertTrue(o["creative_recommendations_json"])
+        self.assertIsNone(o["creative_recommendations_json"][0]["ad_variant_id"])
+        self.assertTrue(any(ref["source_id"] in {"ad_77", "ad_78"} for ref in o["evidence_refs_json"]))
+
+        para = dict(
+            self.r,
+            question="Need minimum of 15 confirmed outcomes. Spend $25 for each arm with setup $10.",
+        )
+        parsed = terms(para)
+        self.assertEqual(parsed.minimum, 15)
+        self.assertEqual(parsed.arm_price, 25.0)
+        self.assertEqual(parsed.fee, 10.0)
+
+    def test_worst_case_non_100_denominator(self):
+        req = next(r for r in self.requests if r["case_id"] == "case_642")
+        x = copy.deepcopy(self.db.collect(req)[1][1])
+        x["secondary"] = dict(
+            x["secondary"],
+            numerator=None,
+            denominator=200,
+            settles_on="2099-01-01",
+        )
+        m = metrics(req, [x])
+        self.assertEqual(m["bounds"]["best_pct"], 0.0)
+        self.assertEqual(m["bounds"]["worst_pct"], 51.0)
+        self.assertFalse(m["secondary"]["meets_limit"])
 
     def test_fixed(self):
         for r in self.requests:

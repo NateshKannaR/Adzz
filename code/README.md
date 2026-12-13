@@ -7,6 +7,7 @@ python3 -m pip install -r code/requirements.txt
 python3 code/models.py
 (cd .models && sha256sum -c ../code/models.sha256)
 python3 code/test_agent.py
+python3 code/test_adversarial.py
 python3 code/main.py --sample
 python3 code/benchmark.py
 python3 code/main.py
@@ -19,16 +20,16 @@ The full main.py run regenerates output.csv, the JSONL run trace, evaluation and
 
 | Requirement | Implementation | Check |
 |---|---|---|
-| Request interpretation | Planner proposes an initial route. planning.terms extracts dated constraints and trial costs. planning.investigate uses observed metrics to narrow the tools and decodes a multi-token action with FLAN-T5. Evidence triggers additional mandatory checks. | Inspect plan and calls in traces/run.jsonl |
+| Request interpretation | `planning.assess_complexity` routes routine vs complex cases (`149` routine, `351` complex on scored run); Planner + `planning.investigate` use constrained FLAN-T5 decoding on complex cases while `planning.terms` parses dated constraints and trial costs | `test_agent.py`, `test_adversarial.py`, and `traces/run.jsonl` |
 | Campaign, scope and eligibility | Evidence.collect attaches SQLite files read-only, uses campaign and case filters, follows delivery IDs and separately permits named peer records | test_scopes and test_cutoff |
 | Time, definitions and missing data | Select latest published matching event and guard per delivery, exclude operational exports, require effective limits, preserve nulls | test_cutoff, test_status and sample benchmark |
 | Cost, outcome and contribution | evidence.metrics sums spend and qualifying counts before dividing. Net equals units times contribution after incentives minus spend. Secondary percentages use summed compatible counts. | test_weight and independent metric recalculation |
-| Visual and copy evidence | Inspector samples frames inside reported windows, computes CLIP similarities, uses copy terms, asset metadata, CTA, brightness and language script. Cache keys include SHA-256, timestamp and pipeline version. | Inspect source IDs and trace frame times against originals |
+| Visual and copy evidence | Inspector samples frames inside reported windows, computes CLIP similarities, uses copy terms, asset metadata, CTA, brightness and language script. Cache keys include SHA-256, timestamp and pipeline version, with per-file metadata/hash caching. | Inspect source IDs and trace frame times against originals |
 | Comparisons | comparison.completed checks actual copy, media, window and CTA differences, separates distinct scopes and reports assignment audit and arm counts. Proposed tests are separate from rollout. | test_multivariate and test_test_cost |
-| Budget | allocator.optimize maximizes qualifying yield or net per dollar with HiGHS in cents and per-scope, per-line and shared bounds. It ranks indivisible blocks by whole outcomes or contribution and enumerates overlapping contracts. | test_fixed, test_scopes and evaluation.main.check |
+| Budget & Counterfactuals | allocator.optimize maximizes qualifying yield or net per dollar with HiGHS in cents and per-scope, per-line and shared bounds. `counterfactual.py` evaluates sensitivity, binding constraints, and stability classes (`stable`, `near_threshold`, `pending_dependent`, `single_event_sensitive`). | `test_fixed`, `test_scopes`, `test_adversarial.py`, `evaluation.main.check` |
 | Uncertainty | One adverse event, fixed cohort worst case where requested, historical yield and a 10% downside scenario | Inspect decision metrics. Scenarios are assumptions, not confidence intervals. |
-| Verification and recovery | Independent SQL and arithmetic, balance reconciliation or alternate SQL recovery for recognized failures | test_corruptions and case verdicts |
-| Usage and artifacts | main.report aggregates actual local calls including uncached image and text encodings | Reconcile JSONL calls with usage_report.md and verify ZIP integrity |
+| Independent Challenger & Recovery | `challenger.py` audits allocations against verifier SQLite records (future cutoffs, missed reports, swaps, bounds, visual grounding, multivariate caveats). `evaluation.main` checks schema, provenance, math, and categorizes errors across 6 dimensions (`structural_validity`, `mathematical_correctness`, `evidence_correctness`, `semantic_completeness`, `creative_grounding`, `decision_feasibility`). | `test_corruptions`, `test_adversarial.py`, and `evaluation/evaluation.md` |
+| Usage and artifacts | main.report aggregates actual local calls including uncached image/text encodings and cache hits | Reconcile JSONL calls with usage_report.md and verify ZIP integrity |
 
 ## Runtime and boundaries
 

@@ -3,9 +3,10 @@ from dataclasses import asdict
 from evidence import groups, metrics
 from allocator import optimize
 from comparison import completed, propose, creative_test
-from planning import investigate
-from models import Planner
+from planning import investigate, assess_complexity
+from models import Planner, Plan
 from creative import Inspector
+import counterfactual
 
 
 def sources(r, rows):
@@ -46,6 +47,13 @@ def sources(r, rows):
                 f"{x['delivery_id']} {s['reported_on']} {s['metric']} {s['numerator']}/{s['denominator']} over {s['window_days']} days. "
                 + (s["settles_on"] or "")
             )
+        if "zero live-mode misroutes" in r["question"].lower():
+            for sr in x["secondary_reports"]:
+                if sr["metric"] == "live_mode_misrouting_rate":
+                    refs[sr["report_id"]] = (
+                        f"{x['delivery_id']} {sr['reported_on']} {sr['metric']} {sr['numerator']}/{sr['denominator']} over {sr['window_days']} days."
+                    )
+                    break
         for v in x["video_segment_metrics"]:
             rate = (
                 round(100 * v["cta_clicks"] / v["playbacks_at_start"], 3)
@@ -70,16 +78,37 @@ class Agent:
         self.inspector = Inspector()
 
     def run(self, r, recovered=None):
-        plan = self.planner(r)
-        calls = [["flan", plan.tokens, 1, plan.route]]
         brief, rows = self.db.collect(r) if recovered is None else recovered
         items = [
             (xs[0], metrics(r, xs))
             for xs in groups(rows, lambda x: (x["scope_id"], x["ad_id"])).values()
         ]
-        notes, inquiry, peer = investigate(self.planner, self.db, r, items, plan, calls)
+        complexity, complexity_reasons = assess_complexity(r, items)
+        calls = []
+        if complexity == "routine":
+            plan = Plan(
+                "allocation",
+                ["allocation", "limits", "reports", "scopes"],
+                0,
+                r["objective"],
+                r["success_event"],
+                r["as_of"],
+                float(r["budget_usd"]),
+                [
+                    r["secondary_metric"],
+                    r["secondary_operator"],
+                    float(r["secondary_limit_pct"]),
+                ],
+            )
+        else:
+            plan = self.planner(r)
+            calls.append(["flan", plan.tokens, 1, plan.route])
+        notes, inquiry, peer = investigate(
+            self.planner, self.db, r, items, plan, calls, complexity=complexity
+        )
         self.inspector.review(r, items, plan, calls)
         alloc, left = optimize(r, items)
+        cf = counterfactual.analyze(r, items, alloc, left)
         funded = {(a["ad_variant_id"], a["scope"]["scope_id"]) for a in alloc}
         comps = completed(r, rows)
         creative = []
@@ -197,6 +226,18 @@ class Agent:
         if slot := re.search(r"test slot in (.*?) using", q):
             base = next((x for x in bases if x["region"] == slot[1]), base)
         test = inquiry["terms"]["experiment"]
+        if (
+            test
+            and "single creative edit" in q.lower()
+            and comps
+            and all(
+                c["status"] == "analyzed"
+                and len(c["varied"]) == 1
+                and "contamination" not in c["finding"].lower()
+                for c in comps
+            )
+        ):
+            test = False
         if "opening-shot" in q.lower() or "playbacks" in q.lower():
             base = next(
                 (
@@ -296,11 +337,55 @@ class Agent:
             notes.append(
                 "Whole outcomes assume unchanged historical yield, rounded down. Lower yield can reverse the ranking."
             )
+        if cf["note"] and (
+            cf["stability"] != "stable"
+            or any(k in q.lower() for k in ("what would change", "how close", "sensitivity"))
+        ):
+            notes.append(cf["note"])
         evidence = sources(r, rows)
         if peer:
-            _, aid, copy = peer
-            evidence.append(dict(source_id=aid, detail=copy))
-            notes.append("Peer copy: " + copy)
+            _, aid, copy, peer_ad = peer
+            peer_obs = ""
+            if peer_ad.get("media_path"):
+                insp = self.inspector.inspect(
+                    dict(peer_ad, video_segment_metrics=[]), q.split(".")[0], calls
+                )
+                peer_obs = insp.get("reference", "")
+            detail_parts = [p for p in [copy, peer_obs] if p]
+            evidence.append(dict(source_id=aid, detail=" | ".join(detail_parts)))
+            notes.append(f"Peer copy ({aid}): {copy}")
+            if not creative and any(
+                k in q.lower()
+                for k in ["brief for one new", "new still-image", "new creative", "suggest one idea"]
+            ):
+                base_obs = base.get("inspection", {}).get("reference", "")
+                if any(k in q.lower() for k in ["brief for one new", "new still-image", "new creative"]):
+                    creative.append(
+                        dict(
+                            ad_variant_id=None,
+                            element="new still-image creative brief",
+                            reference=" | ".join(
+                                p
+                                for p in [
+                                    f"{base['ad_id']}: {base_obs} | {base['ad_copy']}",
+                                    f"{aid} ({peer_ad['brand']}): {peer_obs} | {copy}",
+                                ]
+                                if p
+                            ),
+                            proposed_change=(
+                                f"Show the {base['brand']} vehicle in an active commercial delivery or loading scene inspired by {peer_ad['brand']} ({aid}), keeping the exact featured trim visible on the artwork, paired with route-fit copy and the {base.get('cta') or 'Book Now'} CTA for {base['region'] or base['country']}."
+                            ),
+                        )
+                    )
+                else:
+                    creative.append(
+                        dict(
+                            ad_variant_id=base["ad_id"],
+                            element="peer-inspired creative idea",
+                            reference=f"{aid} ({peer_ad['brand']}): {peer_obs or copy}",
+                            proposed_change=f"Test a visual/copy cue inspired by {peer_ad['brand']} ({aid}) while keeping {base['brand']}'s approved product, offer, and controls fixed.",
+                        )
+                    )
         result = dict(
             case_id=r["case_id"],
             allocations_json=alloc,
@@ -315,7 +400,15 @@ class Agent:
         )
         return result, dict(
             plan=asdict(plan),
+            complexity=complexity,
+            complexity_reasons=complexity_reasons,
             inquiry=inquiry,
+            counterfactuals=cf,
+            sensitivity=dict(
+                stability=cf["stability"],
+                binding_constraint=cf["binding_constraint"],
+                adverse_event_headroom=cf["adverse_event_headroom"],
+            ),
             brief=brief.splitlines()[0],
             calls=calls,
             evidence=[v["source_id"] for v in result["evidence_refs_json"]],

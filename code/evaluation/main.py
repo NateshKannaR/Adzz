@@ -22,11 +22,8 @@ def check(r, o, trace, db):
     brief, rows = snapshot(r, db)
     require(trace["brief"] == brief.splitlines()[0], "campaign")
     valid = {r["case_id"], r["campaign_id"]}
-    if "peer" in r["question"].lower():
-        for ad in db.query(
-            "select * from ads where campaign_id=? and ad_source='peer'",
-            r["campaign_id"],
-        ):
+    for ad in db.peer_ads(r["campaign_id"]):
+        if ad["brand"].lower() in r["question"].lower() or "peer" in r["question"].lower():
             if ad["brand"].lower() in r["question"].lower():
                 valid.add(ad["ad_id"])
     needed = set()
@@ -58,8 +55,36 @@ def check(r, o, trace, db):
         for v in [x["outcome"], x["secondary"]]:
             if v:
                 needed.add(v["report_id"])
+        if "zero live-mode misroutes" in r["question"].lower():
+            for sr in x["secondary_reports"]:
+                if sr["metric"] == "live_mode_misrouting_rate":
+                    needed.add(sr["report_id"])
+                    break
     cited = {v["source_id"] for v in o["evidence_refs_json"]}
     require(needed <= cited <= valid, "evidence")
+    # Evidence-to-claim provenance check: verify cited numeric values match SQLite records.
+    report_index = {}
+    for x in rows:
+        for v in x["outcome_reports"]:
+            report_index[v["report_id"]] = (x["delivery_id"], v["event"], v["count"])
+        for v in x["secondary_reports"]:
+            report_index[v["report_id"]] = (
+                x["delivery_id"],
+                v["metric"],
+                (v["numerator"], v["denominator"]),
+            )
+    for ref in o["evidence_refs_json"]:
+        sid = ref["source_id"]
+        det = str(ref.get("detail", ""))
+        if sid in report_index and sid.startswith("outcome-report_"):
+            _, ev_name, actual_cnt = report_index[sid]
+            if actual_cnt is not None and (m_cnt := re.search(rf"{re.escape(ev_name)}\s+(\d+)|(\d+)\s+outcomes", det)):
+                claimed = int(m_cnt[1] or m_cnt[2])
+                require(claimed == actual_cnt, "evidence claim mismatch")
+        elif sid in report_index and sid.startswith("secondary-report_"):
+            _, met_name, (act_u, act_v) = report_index[sid]
+            if act_u is not None and (m_rat := re.search(r"(\d+)/(\d+)", det)):
+                require(int(m_rat[1]) == act_u and int(m_rat[2]) == act_v, "evidence claim mismatch")
 
     def key(a):
         return a["scope"]["scope_id"], a["ad_variant_id"]
@@ -90,11 +115,14 @@ def check(r, o, trace, db):
             else n
         )
         if obj == "net_value":
+            q_norm = re.sub(r"\$(\d+),(\d+)", r"$\1\2", r["question"])
             match = re.search(
                 r"Contribution is \$([\d.]+)", x["limit"].get("reason", "")
             ) or re.search(
-                r"\$([\d.]+)(?: per qualifying unit)? for " + x["ad_id"] + r"\b",
-                r["question"],
+                r"\$([\d.]+)(?:\s*/\s*unit|\s+per (?:qualifying )?unit)?\s+for\s+"
+                + x["ad_id"]
+                + r"\b",
+                q_norm,
             )
             value = float(match[1] if match else r["outcome_value_usd"] or 0) - float(
                 r["incentive_cost_usd"] or 0
@@ -143,8 +171,12 @@ def check(r, o, trace, db):
             and "worst-case" in r["question"]
             and x["secondary"].get("denominator")
         ):
-            audit = re.search(r"(\d+) misroutes among the (\d+)", r["question"])
-            rate = 100 - int(audit[2]) + int(audit[1])
+            audit = re.search(
+                r"(\d+) misroutes? (?:among|out of|in) (?:the )?(\d+)", r["question"]
+            )
+            v_den = x["secondary"]["denominator"]
+            high = int(audit[1]) + v_den - int(audit[2])
+            rate = 100 * high / v_den
         ok = (
             None
             if rate == None
@@ -153,8 +185,23 @@ def check(r, o, trace, db):
             else rate >= bound
         )
         require(s["meets_limit"] == ok, "limit")
+        extra_ok = True
+        if "zero live-mode misroutes" in r["question"].lower():
+            extra_secs = [
+                next(
+                    (z for z in d["secondary_reports"] if z["metric"] == "live_mode_misrouting_rate"),
+                    {},
+                )
+                for d in xs
+            ]
+            extra_ok = (
+                bool(extra_secs)
+                and all(not z.get("settles_on") for z in extra_secs)
+                and all(z.get("numerator") == 0 and z.get("denominator") for z in extra_secs)
+            )
         if (
             ok
+            and extra_ok
             and n
             and expected != None
             and expected > 0
@@ -276,10 +323,12 @@ def check(r, o, trace, db):
                     import datetime
 
                     due = datetime.datetime.strptime(
-                        re.search("(January|February|December) [0-9]+", r["question"])[
+                        r["as_of"][:4]
+                        + " "
+                        + re.search("(January|February|December) [0-9]+", r["question"])[
                             0
                         ],
-                        "%B %d",
+                        "%Y %B %d",
                     )
                     require(
                         c["fits_deadline"]
@@ -288,5 +337,92 @@ def check(r, o, trace, db):
                     )
     require(tested == {k for k, v in arms.items() if len(v) >= 2}, "completed tests")
     for a in o["creative_recommendations_json"]:
-        require(a["ad_variant_id"] in valid and bool(a["reference"]), "creative source")
+        require(
+            (a["ad_variant_id"] is None or a["ad_variant_id"] in valid)
+            and bool(a.get("reference"))
+            and bool(a.get("element"))
+            and bool(a.get("proposed_change")),
+            "creative source",
+        )
+        ts = re.search(r"(\d+)–(\d+)\s*ms", str(a.get("reference", "")))
+        if ts and a["ad_variant_id"]:
+            s_ms, e_ms = int(ts[1]), int(ts[2])
+            ad_segs = [
+                v
+                for x in rows
+                if x["ad_id"] == a["ad_variant_id"]
+                for v in x["video_segment_metrics"]
+            ]
+            if ad_segs:
+                max_end = max(v["segment_end_ms"] for v in ad_segs)
+                min_start = min(v["segment_start_ms"] for v in ad_segs)
+                require(s_ms >= min_start and e_ms <= max_end, "creative timestamp")
+    require(bool(str(o.get("rationale", "")).strip()), "rationale")
     return sorted(set(errors))
+
+
+ERROR_CATEGORIES = {
+    "contract": "structural_validity",
+    "allocations_json": "structural_validity",
+    "decision_metrics_json": "structural_validity",
+    "creative_recommendations_json": "structural_validity",
+    "comparisons_json": "structural_validity",
+    "evidence_refs_json": "structural_validity",
+    "comparison format": "structural_validity",
+    "reconciliation": "mathematical_correctness",
+    "primary": "mathematical_correctness",
+    "secondary": "mathematical_correctness",
+    "budget": "mathematical_correctness",
+    "ad cap": "mathematical_correctness",
+    "scope cap": "mathematical_correctness",
+    "combined cap": "mathematical_correctness",
+    "capacity": "mathematical_correctness",
+    "projected loss": "mathematical_correctness",
+    "portfolio guard": "mathematical_correctness",
+    "local guard": "mathematical_correctness",
+    "prorated": "mathematical_correctness",
+    "evidence": "evidence_correctness",
+    "evidence claim mismatch": "evidence_correctness",
+    "future": "evidence_correctness",
+    "campaign": "evidence_correctness",
+    "snapshot status": "evidence_correctness",
+    "metric coverage": "semantic_completeness",
+    "completed tests": "semantic_completeness",
+    "missing delivery": "semantic_completeness",
+    "arm evidence": "semantic_completeness",
+    "unisolated change": "semantic_completeness",
+    "rationale": "semantic_completeness",
+    "creative source": "creative_grounding",
+    "creative approval": "creative_grounding",
+    "creative timestamp": "creative_grounding",
+    "segment grounding": "creative_grounding",
+    "authorization": "decision_feasibility",
+    "limit": "decision_feasibility",
+    "block": "decision_feasibility",
+    "forecast": "decision_feasibility",
+    "overlap": "decision_feasibility",
+    "signed terms": "decision_feasibility",
+    "signed bundle": "decision_feasibility",
+    "signed counts": "decision_feasibility",
+    "quoted cost": "decision_feasibility",
+    "trial budget": "decision_feasibility",
+    "trial cost": "decision_feasibility",
+    "missing timing": "decision_feasibility",
+    "timing": "decision_feasibility",
+    "test rule": "decision_feasibility",
+    "test design": "decision_feasibility",
+}
+
+
+def categorize_errors(errors):
+    cats = {
+        "structural_validity": [],
+        "mathematical_correctness": [],
+        "evidence_correctness": [],
+        "semantic_completeness": [],
+        "creative_grounding": [],
+        "decision_feasibility": [],
+    }
+    for e in errors:
+        cats[ERROR_CATEGORIES.get(e, "decision_feasibility")].append(e)
+    return cats

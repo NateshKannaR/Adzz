@@ -68,8 +68,9 @@ def policies(r, o, rows, require):
     }
     ceilings = {}
     members = ()
-    for line in re.split(r"(?<=\.)\s+", q.lower()):
-        if "shared" not in line:
+    q_norm = re.sub(r"\$(\d+),(\d+)", r"$\1\2", q.lower())
+    for line in re.split(r"(?<=[.;])\s+", q_norm):
+        if not any(w in line for w in ("shared", "combined", "joint", "aggregate")):
             continue
         ids = re.findall(r"\bad_\d+\b", line)
         if ids:
@@ -103,7 +104,7 @@ def policies(r, o, rows, require):
                 require(
                     terms in q
                     and counts in q
-                    and len(allocations) == len(re.findall(r"\$\d+ on \w+ ad_", q)),
+                    and len(allocations) == len(re.findall(r"\$\d+ on [A-Za-z][A-Za-z\s-]+? ad_", q)),
                     "signed bundle",
                 )
                 require(

@@ -20,7 +20,9 @@ class Terms:
 
 def terms(r, notes=""):
     q = r["question"].lower()
-    clauses = re.split(r"(?<=[.!?])\s+", q + " " + notes.lower())
+    norm = re.sub(r"\$(\d+),(\d+)", r"$\1\2", q + " " + notes.lower())
+    norm = re.sub(r"(\$\d+(?:\.\d+)?)\s*/\s*(arm|unit)\b", r"\1 per \2", norm)
+    clauses = re.split(r"(?<=[.!?;])\s+", norm)
     minimum = 0
     arm = None
     fee = 0
@@ -31,14 +33,21 @@ def terms(r, notes=""):
         amounts = [Decimal(w[1:]) for w in words if w.startswith("$")]
         ids = tuple(sorted(set(w for w in words if w.startswith("ad_"))))
         if (
-            "confirmed" in words
+            ("confirmed" in words or "qualifying" in words)
             and "outcomes" in words
-            and ("least" in words or "minimum" in words)
+            and any(k in words for k in ("least", "minimum", "fewer", "min"))
         ):
             for i, w in enumerate(words):
-                if w == "confirmed" and i and words[i - 1].isdigit():
+                if w in {"confirmed", "qualifying"} and i and words[i - 1].isdigit():
                     minimum = int(words[i - 1])
-        if "shared" in words and ("cap" in words or "ceiling" in words):
+                elif w in {"least", "minimum", "min"} and i + 1 < len(words) and words[i + 1].isdigit():
+                    minimum = int(words[i + 1])
+                elif w in {"of", "than"} and i + 1 < len(words) and words[i + 1].isdigit() and i > 0 and words[i - 1] in {"minimum", "fewer"}:
+                    minimum = int(words[i + 1])
+        if (
+            any(k in words for k in ("shared", "combined", "joint", "aggregate"))
+            and ("cap" in words or "ceiling" in words)
+        ):
             if ids:
                 targets = ids
             days = [date.fromisoformat(w) for w in words if w.count("-") == 2]
@@ -53,7 +62,7 @@ def terms(r, notes=""):
             "arm" in words
             and amounts
             and "indivisible" not in words
-            and ("per" in words or "each" in words)
+            and any(k in words for k in ("per", "each", "cost"))
         ):
             arm = float(amounts[0])
         if (
@@ -97,14 +106,55 @@ def terms(r, notes=""):
                 "full-budget",
                 "indivisible booking",
                 "no partial blocks",
+                "all-or-nothing",
+                "cannot be split",
+                "must be booked in full",
+                "entire block",
+                "non-divisible",
             ]
         ),
-        "fixed booking options" in q,
+        any(
+            z in q
+            for z in [
+                "fixed booking options",
+                "mutually exclusive bundle",
+                "non-proratable",
+            ]
+        ),
         tuple((k, v[0].isoformat(), v[1]) for k, v in caps.items()),
         arm,
         fee,
         ask,
     )
+
+
+def assess_complexity(r, items, facts=None):
+    """Classify request complexity from observed evidence and contract terms."""
+    facts = facts or terms(r)
+    q = r["question"].lower()
+    reasons = []
+    if facts.experiment or facts.blocks or facts.portfolio or facts.caps or facts.arm_price:
+        reasons.append("contract_terms")
+    if any(x["ab_tests"] for x, m in items):
+        reasons.append("ab_tests")
+    if any(x["video_segment_metrics"] for x, m in items):
+        reasons.append("video_segments")
+    if any(
+        m["primary"]["status"] == "pending" or m["secondary"]["status"] == "pending"
+        for x, m in items
+        if x["eligible"]
+    ):
+        reasons.append("pending_reports")
+    if any(
+        x["limit"].get("reason", "").startswith(("Signed trafficking", "Cross-check", "For the next Nashik"))
+        for x, m in items
+    ) or "placement approval requires" in q:
+        reasons.append("creative_clearance")
+    if any(x["ad_source"] == "peer" for x, m in items) or "peer" in q or "brief for" in q:
+        reasons.append("peer_or_brief")
+    if any(k in q for k in ("worst-case", "disagree", "deck", "delivery_", "stress-test", "additional return")):
+        reasons.append("audit_conflict")
+    return ("complex" if reasons else "routine"), reasons
 
 
 def decode(planner, prompt, options, calls):
@@ -137,7 +187,7 @@ def decode(planner, prompt, options, calls):
     return choice
 
 
-def investigate(planner, db, r, items, plan, calls):
+def investigate(planner, db, r, items, plan, calls, complexity="complex"):
     q = r["question"]
     facts = terms(r)
     summary = []
@@ -177,15 +227,18 @@ def investigate(planner, db, r, items, plan, calls):
     if "disagree" in q or "deck" in q:
         specific.extend(["inspect funnel", "compare clicks"])
     options = sorted(set(specific or options))
-    prompt = (
-        "Which analysis best answers this request given the observed results? Choose from "
-        + ", ".join(options)
-        + ". Request: "
-        + q[:450]
-        + " Results: "
-        + " ".join(summary[:4])
-    )
-    choice = decode(planner, prompt, options, calls)
+    if complexity == "routine":
+        choice = options[0]
+    else:
+        prompt = (
+            "Which analysis best answers this request given the observed results? Choose from "
+            + ", ".join(options)
+            + ". Request: "
+            + q[:450]
+            + " Results: "
+            + " ".join(summary[:4])
+        )
+        choice = decode(planner, prompt, options, calls)
     steps = [choice]
     notes = []
     eligible = [(x, m) for x, m in items if x["eligible"]]
@@ -348,22 +401,28 @@ def investigate(planner, db, r, items, plan, calls):
             raise ValueError("Unresolved cap member")
         steps.append("verify effective shared limits")
     peer = []
-    if "peer" in q.lower() and "delivery_" not in q:
-        steps.append("named peer catalog")
-        for ad in db.query(
-            "select * from ads where campaign_id=? and ad_source='peer'",
-            r["campaign_id"],
-        ):
-            if ad["brand"].lower() in q.lower() and ad["ad_copy"]:
-                overlap = set(q.lower().split()) & set(ad["ad_copy"].lower().split())
-                peer.append((len(overlap), ad["ad_id"], ad["ad_copy"]))
-        if peer:
-            _, aid, copy = max(peer)
-            notes.append(
-                f"{aid} bundles several incentives. The audience and offer mix preclude attributing client performance to one line."
-            )
+    has_peer_in_items = any(x["ad_source"] == "peer" for x, m in items)
+    if not has_peer_in_items:
+        camp_peers = db.peer_ads(r["campaign_id"])
+        named_peers = [ad for ad in camp_peers if ad["brand"].lower() in q.lower()]
+        if named_peers or ("peer" in q.lower() and "delivery_" not in q):
+            steps.append("named peer catalog")
+            for ad in (named_peers or camp_peers):
+                if ad["ad_copy"] or ad["media_path"]:
+                    overlap = set(q.lower().split()) & set((ad["ad_copy"] or "").lower().split())
+                    peer.append((len(overlap), ad["ad_id"], ad["ad_copy"] or "", ad))
+            if peer:
+                _, aid, copy, peer_ad = max(peer, key=lambda t: (t[0], t[1]))
+                if "peer" in q.lower() and "delivery_" not in q:
+                    notes.append(
+                        f"{aid} bundles several incentives. The audience and offer mix preclude attributing client performance to one line."
+                    )
+                else:
+                    notes.append(
+                        f"Peer reference {aid} ({peer_ad['brand']}): {copy}"
+                    )
     return (
         notes,
         dict(terms=asdict(facts), options=options, steps=steps, observations=summary),
-        max(peer) if peer else None,
+        max(peer, key=lambda t: (t[0], t[1])) if peer else None,
     )

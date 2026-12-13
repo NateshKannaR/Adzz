@@ -231,7 +231,7 @@ def feasibility(r, rows, left):
 
 def propose(r, rows, base, left, planner, calls):
     q = r["question"]
-    draft = re.search("draft creative question is ‘(.*?)’", q)
+    draft = re.search(r"draft creative question is [‘'\"](.*?)[’'\"]", q)
     edit = None
     for phrase, idea in [
         ("starter tests", "Run the starter tests before submitting your first review."),
@@ -334,6 +334,9 @@ def creative_test(r, rows, base, proposal):
         element = change
     elif "crop" in change.lower():
         element = "product crop"
+    elif "single creative edit" in q:
+        element = "opening copy with CTA fixed"
+        fixed += ["CTA"]
     if not ref:
         ref = copy
     proposal["varied"] = [element]

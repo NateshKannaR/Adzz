@@ -10,6 +10,7 @@ class Evidence:
         self.db = sqlite3.connect(":memory:", uri=True)
         self.db.row_factory = sqlite3.Row
         self.briefs = {}
+        self.peer_ads_cache = {}
         for p in DATA.glob("campaign_briefs/*.md"):
             s = p.read_text()
             self.briefs[re.search(r"campaign_\d+", s)[0]] = s
@@ -19,6 +20,14 @@ class Evidence:
 
     def query(self, sql, *args):
         return list(map(dict, self.db.execute(sql, args)))
+
+    def peer_ads(self, campaign_id):
+        if campaign_id not in self.peer_ads_cache:
+            self.peer_ads_cache[campaign_id] = self.query(
+                "select * from ads where campaign_id=? and ad_source='peer'",
+                campaign_id,
+            )
+        return self.peer_ads_cache[campaign_id]
 
     def collect(self, r):
         date = r["as_of"]
@@ -125,8 +134,12 @@ def metrics(r, xs):
     op = r["secondary_operator"]
     bound = float(r["secondary_limit_pct"])
     ok = None if rate is None else (rate <= bound if op == "<=" else rate >= bound)
+    q_norm = re.sub(r"\$(\d+),(\d+)", r"$\1\2", q)
     term = re.search(r"Contribution is \$([\d.]+)", l.get("reason", ""))
-    prices = re.findall(r"\$(\d+(?:\.\d+)?) (?:per qualifying unit )?for (ad_\d+)", q)
+    prices = re.findall(
+        r"\$(\d+(?:\.\d+)?)(?:\s*/\s*unit|\s+per (?:qualifying )?unit)?\s+for\s+(ad_\d+)",
+        q_norm,
+    )
     unit = float(
         term[1]
         if term
@@ -171,7 +184,7 @@ def metrics(r, xs):
         "worst-case" in q
         and u is None
         and v
-        and (audit := re.search(r"(\d+) misroutes among the (\d+)", q))
+        and (audit := re.search(r"(\d+) misroutes? (?:among|out of|in) (?:the )?(\d+)", q))
     ):
         low = int(audit[1])
         high = low + v - int(audit[2])
@@ -181,6 +194,29 @@ def metrics(r, xs):
             tolerable_additional=math.floor(bound * v / 100) - low,
         )
         m["secondary"]["meets_limit"] = high * 100 <= bound * v
+    if "zero live-mode misroutes" in q.lower() and r["secondary_metric"] != "live_mode_misrouting_rate":
+        extra_secs = [
+            next(
+                (z for z in d.get("secondary_reports", []) if z["metric"] == "live_mode_misrouting_rate"),
+                {},
+            )
+            for d in xs
+        ]
+        eu = total(extra_secs, "numerator")
+        ev = total(extra_secs, "denominator")
+        extra_ok = (
+            bool(extra_secs)
+            and all(not z.get("settles_on") for z in extra_secs)
+            and eu == 0
+            and bool(ev)
+        )
+        m["extra_secondary_check"] = dict(
+            metric="live_mode_misrouting_rate",
+            numerator=eu,
+            denominator=ev,
+            meets_limit=extra_ok,
+            report_ids=[z["report_id"] for z in extra_secs if z.get("report_id")],
+        )
     if cost and n is not None:
         price = l.get("max_spend_usd") or float(r["budget_usd"])
         count = math.floor(price * n / cost + 1e-9)
