@@ -2,7 +2,15 @@
 
 ## Explain the decision in one minute
 
-I used a small local language model to classify the request and select a creative edit when the brief leaves it open. I kept numerical decisions in a constrained solver. That lets me explain a booking in terms of specific delivery IDs, outcomes, service limits and authorized dollars. CLIP ranks images and decoded frames for placement relevance. It can make mistakes with small text and similar scenes.
+CampaignIQ answers three questions. Which outcomes had settled by the decision date? Which placements satisfy the client’s rules? Where does the next dollar have the highest expected value? A local FLAN-T5 model selects follow-up checks from actions supported by the retrieved evidence. Python calculates the metrics and a constrained optimizer assigns spend. CLIP compares the actual creative assets with placement requirements. A separate SQL path rebuilds each case and checks the result. I can trace a recommendation back to the delivery, report, approval and creative that support it.
+
+## Explain a difficult decision
+
+For a routing audit, 98 of 100 checkouts were resolved. Two remained open. With zero known misroutes, even two additional failures would meet the client’s inclusive 2% ceiling. With one known misroute, the worst case becomes 3%. The client expressly required this worst-case test. The underlying report stays pending in both cases. This is why a pending result can sometimes support a decision without being counted as a measured zero.
+
+## Explain the video evidence
+
+At 5.002 seconds, the pickup selector shows the ASAP option. At 5.9 seconds it also shows scheduled times. The later segment had 29 CTA clicks from 549 starts, compared with 7 from 980 at the opening. Viewers remaining later may be more interested already. The appropriate follow-up is a randomized opening edit with the same audience, copy and offer. Judge it on cost per fulfilled order and the uninstall ceiling after settlement.
 
 ## Walk through one case
 
